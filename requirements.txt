@@ -1,6 +1,6 @@
 Flask
-Flask-Login
 Flask-SQLAlchemy
+PyJWT
 psycopg[binary]
 python-dotenv
 PyPDF2

@@ -17,14 +17,8 @@ from flask import (
     redirect,
     url_for,
     flash,
-    session
-)
-
-from flask_login import (
-    login_user,
-    login_required,
-    logout_user,
-    current_user
+    jsonify,
+    make_response,
 )
 
 from sqlalchemy.exc import IntegrityError
@@ -35,8 +29,22 @@ from werkzeug.utils import secure_filename
 # IMPORT PROJECT MODULES
 # =====================================================
 
+from auth import (
+    admin_jwt_required,
+    clear_admin_cookie,
+    clear_auth_cookie,
+    create_access_token,
+    create_admin_token,
+    get_authenticated_user,
+    get_token_ttl_seconds,
+    is_admin_authenticated,
+    jwt_required,
+    set_admin_cookie,
+    set_auth_cookie,
+    wants_json_response,
+)
 from database import init_db
-from extensions import db, login_manager
+from extensions import db
 from models import User
 from parser.pdf_parser import extract_text_from_pdf
 from parser.docx_parser import extract_text_from_docx
@@ -70,16 +78,22 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 SECRET_FILE = DATA_DIR / "secret.key"
 
-if not SECRET_FILE.exists():
-    SECRET_FILE.write_text(
-        secrets.token_hex(32),
-        encoding="utf-8"
-    )
+secret_key = os.environ.get("SMARTHIRE_SECRET_KEY")
+if not secret_key:
+    if not SECRET_FILE.exists():
+        SECRET_FILE.write_text(
+            secrets.token_hex(32),
+            encoding="utf-8"
+        )
+    secret_key = SECRET_FILE.read_text(encoding="utf-8").strip()
 
-app.config["SECRET_KEY"] = os.environ.get(
-    "SMARTHIRE_SECRET_KEY",
-    SECRET_FILE.read_text(encoding="utf-8").strip()
+app.config["SECRET_KEY"] = secret_key
+app.config["JWT_SECRET_KEY"] = os.environ.get(
+    "JWT_SECRET_KEY",
+    app.config["SECRET_KEY"]
 )
+app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=8)
+app.config["ADMIN_PASSWORD"] = os.environ.get("ADMIN_PASSWORD", "")
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -105,22 +119,13 @@ init_db(app)
 
 
 # =====================================================
-# FLASK LOGIN CONFIGURATION
+# JWT AUTHENTICATION CONTEXT
 # =====================================================
 
-login_manager.init_app(app)
-login_manager.login_view = "login"
-login_manager.login_message = (
-    "Please log in to analyze your resume."
-)
-
-
-@login_manager.user_loader
-def load_user(user_id):
-    try:
-        return db.session.get(User, int(user_id))
-    except (ValueError, TypeError):
-        return None
+@app.context_processor
+def inject_current_user():
+    """Make the JWT-authenticated user available to all templates."""
+    return {"current_user": get_authenticated_user()}
 
 
 # =====================================================
@@ -195,174 +200,298 @@ def home():
 
 
 # =====================================================
-# REGISTRATION PAGE
+# REGISTRATION PAGE & API
 # =====================================================
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _extract_payload() -> dict:
+    """Safely extract a dict payload from JSON or form-encoded request data."""
+    if request.is_json:
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+    return request.form
+
+
+def _str_field(payload: dict, key: str) -> str:
+    """Return a string field from payload, or empty string if missing/non-string."""
+    value = payload.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _auth_error(message, redirect_endpoint, status_code=400):
+    """Return a JSON error for API callers or flash + redirect for browser forms."""
+    if wants_json_response():
+        return jsonify({"error": message}), status_code
+    flash(message, "error")
+    return redirect(url_for(redirect_endpoint))
+
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
 
-    if current_user.is_authenticated:
-        return redirect(url_for("upload_page"))
+    if request.method == "GET":
+        if get_authenticated_user() is not None:
+            return redirect(url_for("upload_page"))
+        return render_template("register.html")
 
-    if request.method == "POST":
+    payload = _extract_payload()
 
-        full_name = request.form.get(
-            "full_name", ""
-        ).strip()
+    full_name = _str_field(payload, "full_name").strip()
+    email = _str_field(payload, "email").strip().lower()
+    password = _str_field(payload, "password")
+    has_confirm = "confirm_password" in payload
+    confirm_password = _str_field(payload, "confirm_password")
 
-        email = request.form.get(
-            "email", ""
-        ).strip().lower()
-
-        password = request.form.get(
-            "password", ""
+    if not all([full_name, email, password]) or (
+        not request.is_json and not confirm_password
+    ):
+        return _auth_error(
+            "Please complete all registration fields.",
+            "register",
         )
 
-        confirm_password = request.form.get(
-            "confirm_password", ""
+    if len(full_name) > 150:
+        return _auth_error(
+            "Full name must be 150 characters or fewer.",
+            "register",
         )
 
-        if not all([
-            full_name,
-            email,
-            password,
-            confirm_password
-        ]):
-            flash(
-                "Please complete all registration fields.",
-                "error"
-            )
-            return redirect(url_for("register"))
+    if len(email) > 255 or not EMAIL_RE.fullmatch(email):
+        return _auth_error("Enter a valid email address.", "register")
 
-        if "@" not in email or "." not in email.split("@")[-1]:
-            flash("Enter a valid email address.", "error")
-            return redirect(url_for("register"))
-
-        if len(password) < 8:
-            flash(
-                "Password must contain at least 8 characters.",
-                "error"
-            )
-            return redirect(url_for("register"))
-
-        password_rules = [
-            (r"[A-Z]", "Password must contain an uppercase letter."),
-            (r"[a-z]", "Password must contain a lowercase letter."),
-            (r"[0-9]", "Password must contain a number."),
-            (r"[^A-Za-z0-9\s]", "Password must contain a special character."),
-        ]
-
-        for pattern, message in password_rules:
-            if not re.search(pattern, password):
-                flash(message, "error")
-                return redirect(url_for("register"))
-
-        if re.search(r"\s", password):
-            flash("Password must not contain spaces or whitespace.", "error")
-            return redirect(url_for("register"))
-
-        if password != confirm_password:
-            flash("Passwords do not match.", "error")
-            return redirect(url_for("register"))
-
-        user = User(full_name=full_name, email=email)
-        user.set_password(password)
-
-        try:
-            db.session.add(user)
-            db.session.commit()
-
-        except IntegrityError:
-            db.session.rollback()
-
-            flash(
-                "An account with this email already exists.",
-                "error"
-            )
-
-            return redirect(url_for("register"))
-
-        flash(
-            "Account created successfully. Please log in.",
-            "success"
+    if len(password) < 8:
+        return _auth_error(
+            "Password must contain at least 8 characters.",
+            "register",
         )
 
-        return redirect(url_for("login"))
+    password_rules = [
+        (r"[A-Z]", "Password must contain an uppercase letter."),
+        (r"[a-z]", "Password must contain a lowercase letter."),
+        (r"[0-9]", "Password must contain a number."),
+        (r"[^A-Za-z0-9\s]", "Password must contain a special character."),
+    ]
 
-    return render_template("register.html")
+    for pattern, message in password_rules:
+        if not re.search(pattern, password):
+            return _auth_error(message, "register")
+
+    if re.search(r"\s", password):
+        return _auth_error(
+            "Password must not contain spaces or whitespace.",
+            "register",
+        )
+
+    if (not request.is_json or has_confirm) and password != confirm_password:
+        return _auth_error("Passwords do not match.", "register")
+
+    user = User(full_name=full_name, email=email)
+    user.set_password(password)
+
+    try:
+        db.session.add(user)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return _auth_error(
+            "An account with this email already exists.",
+            "register",
+            status_code=409,
+        )
+
+    if wants_json_response():
+        return jsonify({
+            "message": "Account created successfully. Please log in.",
+            "user": user.to_dict(),
+        }), 201
+
+    flash("Account created successfully. Please log in.", "success")
+    return redirect(url_for("login"))
 
 
 # =====================================================
-# LOGIN PAGE
+# LOGIN PAGE & JWT TOKEN ISSUANCE
 # =====================================================
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
 
-    if current_user.is_authenticated:
-        return redirect(url_for("upload_page"))
+    if request.method == "GET":
+        if get_authenticated_user() is not None:
+            return redirect(url_for("upload_page"))
+        return render_template("login.html")
 
-    if request.method == "POST":
+    payload = _extract_payload()
 
-        email = request.form.get(
-            "email", ""
-        ).strip().lower()
+    email = _str_field(payload, "email").strip().lower()
+    password = _str_field(payload, "password")
 
-        password = request.form.get(
-            "password", ""
+    if not email or not password:
+        return _auth_error(
+            "Please enter your email and password.",
+            "login",
         )
 
-        if not email or not password:
-            flash(
-                "Please enter your email and password.",
-                "error"
-            )
-            return redirect(url_for("login"))
+    user = db.session.execute(
+        db.select(User).filter_by(email=email)
+    ).scalar_one_or_none()
 
-        user = db.session.execute(
-            db.select(User).filter_by(email=email)
-        ).scalar_one_or_none()
-
-        if user is None or not user.check_password(password):
-
-            flash(
-                "Invalid email or password.",
-                "error"
-            )
-
-            return redirect(url_for("login"))
-
-        login_user(user)
-
-        session.permanent = True
-
-        flash(
-            f"Welcome to SmartHire, {user.full_name}!",
-            "success"
+    if user is None or not user.check_password(password):
+        return _auth_error(
+            "Invalid email or password.",
+            "login",
+            status_code=401,
         )
 
-        # Redirect to resume analysis after login
-        return redirect(url_for("upload_page"))
+    access_token = create_access_token(user)
+    expires_in = get_token_ttl_seconds()
 
-    return render_template("login.html")
+    if wants_json_response():
+        response = make_response(
+            jsonify({
+                "message": f"Welcome to SmartHire, {user.full_name}!",
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "user": user.to_dict(),
+            }),
+            200,
+        )
+        set_auth_cookie(response, access_token)
+        return response
+
+    flash(f"Welcome to SmartHire, {user.full_name}!", "success")
+    response = make_response(redirect(url_for("upload_page")))
+    set_auth_cookie(response, access_token)
+    return response
 
 
 # =====================================================
-# LOGOUT
+# CURRENT USER & LOGOUT
 # =====================================================
+
+@app.route("/api/auth/me", methods=["GET"])
+@jwt_required
+def auth_me():
+    """Return the currently authenticated user's profile from JWT."""
+    user = get_authenticated_user()
+    return jsonify({"user": user.to_dict()}), 200
+
 
 @app.route("/logout", methods=["POST"])
-@login_required
 def logout():
 
-    logout_user()
+    if wants_json_response():
+        response = make_response(
+            jsonify({"message": "You have logged out successfully."}),
+            200,
+        )
+        clear_auth_cookie(response)
+        return response
 
-    flash(
-        "You have logged out successfully.",
-        "success"
+    flash("You have logged out successfully.", "success")
+    response = make_response(redirect(url_for("login")))
+    clear_auth_cookie(response)
+    return response
+
+
+# =====================================================
+# ADMIN AUTHENTICATION & DASHBOARD
+# =====================================================
+
+@app.route("/admin", methods=["GET"])
+def admin_root():
+    """Redirect /admin to the dashboard if authenticated, otherwise admin login."""
+    if is_admin_authenticated():
+        return redirect(url_for("admin_dashboard"))
+    return redirect(url_for("admin_login"))
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    """Authenticate the admin using the fixed ADMIN_PASSWORD environment variable."""
+    if request.method == "GET":
+        if is_admin_authenticated():
+            return redirect(url_for("admin_dashboard"))
+        return render_template("admin_login.html")
+
+    payload = _extract_payload()
+    password = _str_field(payload, "password")
+
+    configured_password = (
+        app.config.get("ADMIN_PASSWORD")
+        or os.environ.get("ADMIN_PASSWORD", "")
     )
+    if not configured_password:
+        return _auth_error(
+            "Admin login is not configured. Set ADMIN_PASSWORD in the environment.",
+            "admin_login",
+            status_code=503,
+        )
 
-    return redirect(url_for("login"))
+    if not password:
+        return _auth_error(
+            "Please enter the admin password.",
+            "admin_login",
+            status_code=400,
+        )
+
+    if not secrets.compare_digest(
+        password.encode("utf-8"),
+        configured_password.encode("utf-8"),
+    ):
+        return _auth_error(
+            "Invalid admin password.",
+            "admin_login",
+            status_code=401,
+        )
+
+    admin_token = create_admin_token()
+    expires_in = get_token_ttl_seconds()
+
+    if wants_json_response():
+        response = make_response(
+            jsonify({
+                "message": "Admin login successful.",
+                "access_token": admin_token,
+                "token_type": "Bearer",
+                "role": "admin",
+                "expires_in": expires_in,
+            }),
+            200,
+        )
+        set_admin_cookie(response, admin_token)
+        return response
+
+    response = make_response(redirect(url_for("admin_dashboard")))
+    set_admin_cookie(response, admin_token)
+    return response
+
+
+@app.route("/admin/dashboard", methods=["GET"])
+@admin_jwt_required
+def admin_dashboard():
+    """Render the blank admin dashboard page."""
+    return render_template("admin_dashboard.html")
+
+
+@app.route("/admin/logout", methods=["POST"])
+def admin_logout():
+    """Log out the admin by clearing the admin JWT cookie."""
+    if wants_json_response():
+        response = make_response(
+            jsonify({"message": "Admin logged out successfully."}),
+            200,
+        )
+        clear_admin_cookie(response)
+        return response
+
+    flash("You have logged out of the admin dashboard.", "success")
+    response = make_response(redirect(url_for("admin_login")))
+    clear_admin_cookie(response)
+    return response
 
 
 # =====================================================
@@ -370,7 +499,7 @@ def logout():
 # =====================================================
 
 @app.route("/upload", methods=["GET", "POST"])
-@login_required
+@jwt_required
 def upload_page():
 
     if request.method == "GET":
@@ -532,7 +661,7 @@ def upload_page():
 @app.errorhandler(RequestEntityTooLarge)
 def handle_large_file(error):
 
-    if not current_user.is_authenticated:
+    if get_authenticated_user() is None:
         return redirect(url_for("login"))
 
     return render_home_error(
