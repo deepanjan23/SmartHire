@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#101936">
+
+    <title>SmartHire | Admin Dashboard</title>
+
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: Arial, sans-serif;
+        }
+
+        body {
+            min-height: 100vh;
+            background: #ffffff;
+            color: #101936;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .admin-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 16px 32px;
+            border-bottom: 1px solid #e5e7eb;
+            background: #ffffff;
+        }
+
+        .admin-title {
+            font-size: 18px;
+            font-weight: 700;
+            color: #101936;
+        }
+
+        .logout-button {
+            padding: 8px 16px;
+            border: 1px solid #d1d5db;
+            border-radius: 8px;
+            background: #ffffff;
+            color: #101936;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background 0.2s ease;
+        }
+
+        .logout-button:hover {
+            background: #f3f4f6;
+        }
+
+        .dashboard-canvas {
+            flex: 1;
+        }
+    </style>
+</head>
+
+<body>
+
+    <header class="admin-header">
+        <span class="admin-title">SmartHire Admin Dashboard</span>
+
+        <form action="{{ url_for('admin_logout') }}" method="POST">
+            <button type="submit" class="logout-button">Logout</button>
+        </form>
+    </header>
+
+    <main class="dashboard-canvas" aria-label="Admin dashboard content"></main>
+
+</body>
+</html>
